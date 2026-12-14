@@ -838,6 +838,25 @@ def browser_notify(title, body):
         height=0,
     )
 
+
+def scan_pool_parallel(pool, fetch_func, label="正在掃描"):
+    """8隻同時掃描，加進度條，避免逐隻排隊等到似load唔到。"""
+    results = []
+    progress = st.progress(0, text=f"{label}，請稍候...")
+    done_count = 0
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {executor.submit(fetch_func, t): t for t in pool}
+        for future in as_completed(futures):
+            done_count += 1
+            progress.progress(done_count / len(pool),
+                              text=f"{label} {done_count}/{len(pool)} 隻，請稍候...")
+            try:
+                results.append((futures[future], future.result()))
+            except Exception:
+                results.append((futures[future], None))
+    progress.empty()
+    return results
+
 # ====================== Tab 1: 自動掃描器 ======================
 with tab1:
     section_title("radar", "自動全市場掃描器")
@@ -929,19 +948,20 @@ with tab2:
         st.info(f"香港時間 {hk_now:%H:%M}｜建議14:45後掃描，結果會俾埋翌日高開2%+機會、建議買入時間/價、止盈止蝕（教育估算，唔係保證）")
 
     if st.button("掃描港股翌日爆升候選", type="primary"):
-        with st.spinner("正在掃描港股候選，請稍候..."):
-            results = []
-            for t in HK_BREAKOUT_POOL:
-                data = fetch_hk_next_day_candidate(t)
-                if data:
-                    results.append(data)
-                    log_scan("HK", "潛在爆升候選", data["代碼"], data["現價"],
-                             "預計翌日高開2%以上", data["止盈"], data["止蝕"])
-                else:
-                    basic = fetch_data(t, "HK")
-                    if basic:
-                        log_scan("HK", "潛在爆升候選", basic['ticker'], basic['price'],
-                                 "無訊號，預計唔會大升")
+        results = []
+        scanned = scan_pool_parallel(HK_BREAKOUT_POOL, fetch_hk_next_day_candidate, "正在掃描港股候選")
+        missing = []
+        for t, data in scanned:
+            if data:
+                results.append(data)
+                log_scan("HK", "潛在爆升候選", data["代碼"], data["現價"],
+                         "預計翌日高開2%以上", data["止盈"], data["止蝕"])
+            else:
+                missing.append(t)
+        for t, basic in scan_pool_parallel(missing, lambda x: fetch_data(x, "HK"), "正在記錄其餘港股") if missing else []:
+            if basic:
+                log_scan("HK", "潛在爆升候選", basic['ticker'], basic['price'],
+                         "無訊號，預計唔會大升")
         if results:
             results = sorted(results, key=lambda x: x["機會評分"], reverse=True)
             for item in results:
@@ -1063,19 +1083,20 @@ with tab6:
 
     if manual_scan or due:
         st.session_state.us_news_last_scan = time.time()
-        with st.spinner("正在掃描美股重磅消息放量股，請稍候..."):
-            results = []
-            for t in US_NEWS_POOL:
-                data = fetch_us_heavy_news_candidate(t)
-                if data:
-                    results.append(data)
-                    log_scan("US", "有重磅消息爆升", data["代碼"], data["現價"],
-                             "重磅消息，預計上升" if data["標記"] == "重磅" else "有消息放量，預計上升")
-                else:
-                    basic = fetch_data(t, "US")
-                    if basic:
-                        log_scan("US", "有重磅消息爆升", basic['ticker'], basic['price'],
-                                 "無訊號，預計唔會大升")
+        results = []
+        scanned = scan_pool_parallel(US_NEWS_POOL, fetch_us_heavy_news_candidate, "正在掃描美股重磅消息股")
+        missing = []
+        for t, data in scanned:
+            if data:
+                results.append(data)
+                log_scan("US", "有重磅消息爆升", data["代碼"], data["現價"],
+                         "重磅消息，預計上升" if data["標記"] == "重磅" else "有消息放量，預計上升")
+            else:
+                missing.append(t)
+        for t, basic in scan_pool_parallel(missing, lambda x: fetch_data(x, "US"), "正在記錄其餘美股") if missing else []:
+            if basic:
+                log_scan("US", "有重磅消息爆升", basic['ticker'], basic['price'],
+                         "無訊號，預計唔會大升")
         st.session_state.us_news_results = results
         if results:
             heavy = [r for r in results if r["標記"] == "重磅"]
