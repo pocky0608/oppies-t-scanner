@@ -6,6 +6,7 @@ import re
 import time
 import json
 import os
+import urllib.request
 from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 import streamlit.components.v1 as components
@@ -357,7 +358,147 @@ max_risk = st.sidebar.number_input("單筆最大風險 (HKD)", value=80, min_val
 atr_multiplier = st.sidebar.slider("止蝕 ATR 倍數", 0.8, 1.5, 1.0, 0.1)
 rr_target = st.sidebar.slider("目標 R:R", 1.5, 3.0, 2.0, 0.1)
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["自動掃描器", "潛在爆升候選", "倉位計算器", "互動圖表", "Alert", "有重磅消息爆升", "每日掃描紀錄"])
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(["自動掃描器", "潛在爆升候選", "倉位計算器", "互動圖表", "Alert", "有重磅消息爆升", "每日掃描紀錄", "落單前核對"])
+
+
+def _t_checklist(hist, today, price, vwap, atr, rvol, market_choice):
+    """用已下載嘅5分鐘數據計做T checklist，唔加新數據來源，唔改原本掃描條件。
+    yfinance有延遲，結果只係候選提示，落單前要喺富途核實即時價同燭形。"""
+    result = {
+        't_status': '資料不足', 't_missing': '5分鐘數據不足', 't_score': 0,
+        'confirmation': '未有', 'k': None, 't_stop': None, 't_target': None,
+        'pdh': None, 'day_change_pct': None, 'vwap_distance_atr': None, 't_volume_ratio': None,
+    }
+    try:
+        if today is None or len(today) < 2 or not atr or pd.isna(atr) or atr <= 0:
+            return result
+        last = today.iloc[-1]
+        prev = today.iloc[-2]
+        last_open, last_close = float(last['Open']), float(last['Close'])
+        last_high, last_low = float(last['High']), float(last['Low'])
+        prev_open, prev_close = float(prev['Open']), float(prev['Close'])
+
+        # 上一個交易日高位 PDH 同收市價（真日升幅，唔係5分鐘升幅）
+        hist_dates = pd.to_datetime(hist.index)
+        unique_days = sorted(set(hist_dates.date))
+        pdh = None
+        prev_day_close = None
+        if len(unique_days) >= 2:
+            prior_day = hist[hist_dates.date == unique_days[-2]]
+            if not prior_day.empty:
+                pdh = float(prior_day['High'].max())
+                prev_day_close = float(prior_day['Close'].iloc[-1])
+        if prev_day_close:
+            result['day_change_pct'] = round((price / prev_day_close - 1) * 100, 2)
+        result['pdh'] = round(pdh, 2) if pdh else None
+
+        # 確認燭：Bullish Engulfing 要陽燭實體完全包住前一支陰燭實體；Hammer 要長下影
+        engulfing = (
+            prev_close < prev_open and last_close > last_open
+            and last_open <= prev_close and last_close >= prev_open
+        )
+        body = abs(last_close - last_open)
+        lower_shadow = min(last_open, last_close) - last_low
+        upper_shadow = last_high - max(last_open, last_close)
+        hammer = body > 0 and lower_shadow >= 2 * body and upper_shadow <= body and last_close > last_open
+        confirmation = 'Bullish Engulfing（陽燭吞沒）' if engulfing else ('Hammer（錘頭燭）' if hammer else '未有')
+        result['confirmation'] = confirmation
+
+        # 開市頭30分鐘只觀察，等VWAP形成（港股/美股都係當地09:30開市）
+        time_ok = True
+        try:
+            idx = pd.to_datetime(today.index)
+            tz_name = "Asia/Hong_Kong" if market_choice == "HK" else "America/New_York"
+            if idx.tz is not None:
+                idx = idx.tz_convert(tz_name)
+            last_time = idx[-1].time()
+            if dtime(9, 30) <= last_time < dtime(10, 0):
+                time_ok = False
+        except Exception:
+            pass
+
+        vwap_distance_atr = (price - vwap) / atr
+        result['vwap_distance_atr'] = round(vwap_distance_atr, 2)
+        vwap_hold = price > vwap and prev_close > vwap
+        pullback_zone = 0 <= vwap_distance_atr <= 0.75
+        # 確認燭量比：最新燭成交量 vs 之前20支5分鐘燭平均，唔同RVOL嗰個計法
+        prior_volumes = hist['Volume'].iloc[-21:-1] if len(hist) > 1 else hist['Volume']
+        avg_prior_volume = float(prior_volumes.mean()) if len(prior_volumes) else 0
+        volume_ratio = float(last['Volume']) / avg_prior_volume if avg_prior_volume > 0 else 0
+        result['t_volume_ratio'] = round(volume_ratio, 2)
+        volume_ok = volume_ratio >= 1.5
+
+        support_distance = price - last_low
+        k = support_distance / atr if support_distance > 0 else None
+        k_ok = k is not None and 1.0 <= k <= 2.0
+        stop = price - support_distance if support_distance > 0 else None
+        target = price + support_distance * 2 if support_distance > 0 else None
+        result['k'] = round(k, 2) if k is not None else None
+        result['t_stop'] = round(stop, 2) if stop else None
+        result['t_target'] = round(target, 2) if target else None
+
+        # 目標要喺PDH阻力之前做到1:2；已升穿PDH就當突破，唔用PDH擋目標
+        resistance_ok = True
+        if pdh and target and price < pdh and target > pdh:
+            resistance_ok = False
+
+        chasing = vwap_distance_atr > 1.0 or (last_close - last_open) > 2 * atr
+
+        checks = [
+            (time_ok, '開市頭30分鐘，等VWAP形成'),
+            (vwap_hold, '未連續企穩VWAP之上'),
+            (pullback_zone, '未回落到VWAP附近（0至0.75倍ATR）'),
+            (engulfing or hammer, '未有完全吞沒燭/Hammer確認'),
+            (volume_ok, '成交量未大過平均1.5倍'),
+            (k_ok, 'k唔喺1.0至2.0'),
+            (resistance_ok, '目標未到1:2就撞PDH阻力'),
+        ]
+        missing = [label for ok, label in checks if not ok]
+        result['t_score'] = sum(1 for ok, _ in checks if ok)
+        result['t_missing'] = '、'.join(missing) if missing else '冇'
+        if chasing:
+            result['t_status'] = '追高，唔好入'
+        elif not missing:
+            result['t_status'] = '齊條件，富途核實先入'
+        else:
+            result['t_status'] = f'差{len(missing)}項，等等先'
+        return result
+    except Exception:
+        return result
+
+
+def fetch_eastmoney_live(ticker, market_choice):
+    """東方財富即時價（約延遲十幾秒），攞唔到就回傳 None 用返 Yahoo。"""
+    code = ticker.replace(".HK", "").strip().upper()
+    if market_choice == "HK":
+        secids = [f"116.{code.zfill(5)}"]
+    else:
+        secids = [f"105.{code}", f"106.{code}", f"107.{code}"]
+    hosts = ["82.push2.eastmoney.com", "91.push2.eastmoney.com",
+             "48.push2.eastmoney.com", "push2delay.eastmoney.com"]
+    for secid in secids:
+        for host in hosts:
+            try:
+                url = (f"https://{host}/api/qt/stock/get?secid={secid}"
+                       "&fields=f43,f57,f58,f59,f60,f86")
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                data = payload.get("data") or {}
+                raw, scale = data.get("f43"), data.get("f59")
+                if raw in (None, "-", 0) or scale is None:
+                    continue
+                if market_choice == "US" and str(data.get("f57", "")).upper() != code:
+                    continue
+                price = round(float(raw) / (10 ** int(scale)), 2)
+                quote_time = ""
+                if data.get("f86"):
+                    quote_time = datetime.fromtimestamp(
+                        int(data["f86"]), ZoneInfo("Asia/Hong_Kong")).strftime("%H:%M:%S")
+                return {"price": price, "quote_time": quote_time}
+            except Exception:
+                continue
+    return None
 
 def fetch_data(ticker, market_choice):
     try:
@@ -372,6 +513,13 @@ def fetch_data(ticker, market_choice):
         if hist.empty or today.empty:
             return None
         price = round(today['Close'].iloc[-1], 2)
+        live = fetch_eastmoney_live(t, market_choice)
+        price_source = "Yahoo（延遲）"
+        quote_time = ""
+        if live:
+            price = live["price"]
+            price_source = "東方財富即時"
+            quote_time = live["quote_time"]
         vol = int(today['Volume'].iloc[-1])
         avg_vol = int(hist['Volume'].mean())
         rvol = round(vol / avg_vol, 2) if avg_vol > 0 else 1.0
@@ -380,7 +528,9 @@ def fetch_data(ticker, market_choice):
         vwap = round((today['Close'] * today['Volume']).sum() / today['Volume'].sum(), 2)
         prev_close = hist['Close'].iloc[-2] if len(hist) > 1 else price
         change_pct = round((price - prev_close)/prev_close * 100, 2)
-        return {'ticker': t, 'price': price, 'vwap': vwap, 'atr': atr, 'rvol': rvol, 'change_pct': change_pct}
+        data = {'ticker': t, 'price': price, 'vwap': vwap, 'atr': atr, 'rvol': rvol, 'change_pct': change_pct, 'price_source': price_source, 'quote_time': quote_time}
+        data.update(_t_checklist(hist, today, price, vwap, atr, rvol, market_choice))
+        return data
     except:
         return None
 
@@ -692,7 +842,7 @@ def browser_notify(title, body):
 with tab1:
     section_title("radar", "自動全市場掃描器")
     with st.expander("查看掃描條件", expanded=False):
-        st.caption(f"**目前市場：{market}** | 程式自動掃描大量活躍股票並篩選")
+        st.caption(f"**目前市場：{market}** | 原本條件照舊：RVOL ≥ 1.7 且現價 > VWAP；下面再加做T checklist俾你逐隻睇，唔會因為checklist差一項就刪走隻股")
 
     if market == "HK":
         stock_pool = ["0700","9988","2318","0388","0005","1299","3690","9618","1024","9888","1810","1211","9999","6869","2382","3968","1398","3988","0001","0016","0285","0669","2020","2269","9961","9688","0788","2018","1347","1119","6690","9626","0981","2025","9992","1038","0175","0288","0386","0002","0823","1113","6881","9997"]
@@ -700,8 +850,10 @@ with tab1:
         stock_pool = ["NVDA","TSLA","SMCI","ARM","PLTR","COIN","MSTR","AMD","DELL","MU","META","AAPL","GOOGL","AMZN","MSFT","NFLX","AVGO","CRWD","SNOW","DDOG","RIVN","SOFI","HOOD","ROKU","UPST","AMD","INTC","QCOM","AMAT","KLAC","ASML","TQQQ","SPY","IWM","QQQ"]
 
     st.info(f"目前自動掃描池有 **{len(stock_pool)}** 隻活躍股票（{market}市場）")
+    only_t_ready = st.checkbox("只顯示做T checklist達標", value=True, key="only_t_ready")
+    auto_refresh = st.checkbox("每60秒自動重新掃描（app要開住）", value=False, key="auto_refresh_scan")
 
-    if st.button("掃描整個市場", type="primary"):
+    if st.button("掃描整個市場", type="primary") or auto_refresh:
         with st.spinner("正在掃描整個市場，請稍候..."):
             results = []
             for t in stock_pool:
@@ -712,15 +864,49 @@ with tab1:
                              "Long Bias，預計上升" if matched else "無訊號，預計唔會大升")
                 if data and data['rvol'] >= 1.7 and data['price'] > data['vwap']:
                     bias = "Strong Long Bias" if data['change_pct'] > 1.0 else "Long Bias"
-                    results.append([data['ticker'], data['price'], data['vwap'], data['atr'], data['rvol'], data['change_pct'], bias])
+                    results.append({**data, 'bias': bias})
 
             if results:
-                df = pd.DataFrame(results, columns=["Ticker", "現價", "VWAP", "ATR", "RVOL", "升幅%", "Bias"])
-                df = df.sort_values("RVOL", ascending=False).reset_index(drop=True)
-                st.dataframe(df, use_container_width=True, hide_index=True)
-                st.success(f"掃描完成！找到 {len(results)} 個符合條件的機會")
+                # 齊做T條件排最前，其次差最少項，再睇RVOL；原本入選條件冇改
+                results = sorted(results, key=lambda x: (x.get('t_status') != '齊條件，富途核實先入', -x.get('t_score', 0), -x['rvol']))
+                if only_t_ready:
+                    results = [x for x in results if x.get('t_status') == '齊條件，富途核實先入']
+                st.caption("現價用東方財富即時價（約延遲十幾秒，卡片會寫報價時間；攞唔到先用Yahoo）。VWAP、ATR、吞沒燭同成交量仍然用Yahoo 5分鐘數據，可能延遲約15分鐘。齊條件都唔係保證，落單前喺富途核對即時價，預先set止蝕單。")
+                for item in results:
+                    fields = [
+                        ("做T狀態", item.get('t_status', '資料不足')),
+                        ("差咩", item.get('t_missing', '')),
+                        ("現價", item['price']), ("數據來源", item.get('price_source', '')),
+                        ("報價時間", item.get('quote_time', '')), ("VWAP", item['vwap']),
+                        ("離VWAP（ATR倍數）", item.get('vwap_distance_atr')),
+                        ("ATR", item['atr']), ("RVOL", item['rvol']), ("確認燭量比", item.get('t_volume_ratio')),
+                        ("日升幅%", item.get('day_change_pct')),
+                        ("5分鐘升幅%", item['change_pct']),
+                        ("確認燭", item.get('confirmation', '未有')),
+                        ("k值", item.get('k')), ("PDH（上日高位）", item.get('pdh')),
+                        ("參考止蝕", item.get('t_stop')), ("參考目標（1:2）", item.get('t_target')),
+                        ("Bias", item['bias']),
+                    ]
+                    grid = "".join(
+                        f'<div class="candidate-item"><div class="candidate-label">{label}</div>'
+                        f'<div class="candidate-value">{value}</div></div>'
+                        for label, value in fields
+                    )
+                    st.markdown(
+                        f'<div class="candidate-card"><div class="candidate-ticker">{item["ticker"]}</div>'
+                        f'<div class="candidate-grid">{grid}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                if results:
+                    st.success(f"掃描完成！顯示 {len(results)} 隻" + ("做T checklist達標" if only_t_ready else "符合原本RVOL/VWAP條件的候選"))
+                else:
+                    st.warning("暫時未有做T checklist達標嘅股票；可以取消「只顯示做T checklist達標」睇差幾多項")
             else:
                 st.warning("今日暫無 RVOL ≥ 1.7 且高於 VWAP 的強勢股票")
+
+    if auto_refresh:
+        time.sleep(60)
+        st.rerun()
 
 # ====================== Tab 2: 潛在爆升候選 ======================
 with tab2:
@@ -954,3 +1140,122 @@ with tab7:
         )
     else:
         st.info("暫時未有掃描紀錄；去其他 Tab 掃描一次，呢度就會自動列出")
+
+
+# ====================== Tab 8: 落單前核對（人手入數字） ======================
+with tab8:
+    section_title("calculator", "落單前核對")
+    st.caption("喺富途睇到咩數字就入咩數字，㩒「核對」即出答案。唔使自己計。")
+
+    with st.expander("睇模擬富途版面：邊度搵輸入數據", expanded=True):
+        st.markdown(
+            """
+            <div style="max-width:520px;margin:auto;background:#111827;color:#f9fafb;border-radius:28px;padding:18px;border:3px solid #2f2a26;box-shadow:6px 7px 0 rgba(47,42,38,.15);font-family:'Noto Sans TC',sans-serif">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <div><div style="font-size:1.25rem;font-weight:900">00100 MINIMAX-W</div><div style="color:#9ca3af">模擬版面，唔係真截圖</div></div>
+                <div style="text-align:right"><div style="font-size:1.7rem;font-weight:900;color:#34d399">228.40</div><div style="color:#fbbf24;font-weight:800">① 富途即時價</div></div>
+              </div>
+              <div style="display:flex;gap:8px;margin:14px 0"><span style="background:#374151;border-radius:999px;padding:4px 10px">分時</span><span style="background:#f59e0b;color:#111827;border-radius:999px;padding:4px 10px;font-weight:900">5分鐘</span><span style="background:#374151;border-radius:999px;padding:4px 10px">日K</span><span style="color:#fbbf24;font-weight:800">② 揀5分鐘</span></div>
+              <div style="position:relative;height:210px;background:linear-gradient(#1f2937 1px,transparent 1px),linear-gradient(90deg,#1f2937 1px,transparent 1px);background-size:36px 36px;border-radius:16px;overflow:hidden">
+                <div style="position:absolute;left:0;right:0;top:118px;border-top:3px dashed #f59e0b"></div>
+                <div style="position:absolute;right:8px;top:96px;color:#fbbf24;font-weight:900">③ VWAP 224.45</div>
+                <div style="position:absolute;left:0;right:0;top:38px;border-top:2px dotted #f87171"></div>
+                <div style="position:absolute;left:8px;top:16px;color:#fca5a5;font-weight:900">④ 阻力／PDH 240.00</div>
+                <div style="position:absolute;left:150px;top:62px;width:28px;height:72px;background:#ef4444;border-radius:4px"></div>
+                <div style="position:absolute;left:164px;top:48px;width:3px;height:104px;background:#ef4444"></div>
+                <div style="position:absolute;left:205px;top:52px;width:30px;height:88px;background:#22c55e;border-radius:4px"></div>
+                <div style="position:absolute;left:219px;top:42px;width:3px;height:116px;background:#22c55e"></div>
+                <div style="position:absolute;left:118px;bottom:8px;color:#fca5a5;font-weight:800">⑤ 前陰燭開／收</div>
+                <div style="position:absolute;left:242px;bottom:8px;color:#86efac;font-weight:800">⑥ 確認陽燭開／收／最低</div>
+              </div>
+              <div style="display:flex;align-items:flex-end;gap:7px;height:72px;margin-top:14px;border-bottom:2px solid #4b5563;padding:0 8px">
+                <div style="width:24px;height:28px;background:#6b7280"></div><div style="width:24px;height:36px;background:#6b7280"></div><div style="width:24px;height:30px;background:#ef4444"></div><div style="width:24px;height:64px;background:#22c55e"></div>
+                <div style="color:#fbbf24;font-weight:900;padding-bottom:8px">⑦ 確認燭成交量<br><span style="color:#d1d5db">平均量睇均量線</span></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;margin-top:14px;background:#1f2937;border-radius:14px;padding:10px 12px">
+                <span>指標：VWAP</span><span style="color:#fbbf24;font-weight:900">⑧ ATR 5.243</span><span>MAVOL</span>
+              </div>
+              <div style="margin-top:12px;color:#d1d5db;line-height:1.7">
+                ① 右上角大字 = 即時價　② K線揀5分鐘　③ 橙色虛線 = VWAP<br>
+                ④ 上面阻力／昨日高位　⑤ 㩒前一支陰燭睇開市／收市<br>
+                ⑥ 㩒確認陽燭睇開市／收市／最低位　⑦ 下面量柱 = 成交量<br>
+                ⑧ 指標區搜尋 ATR，入5分鐘ATR數值
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+    c1, c2 = st.columns(2)
+    with c1:
+        m_price = st.number_input("富途即時價（入場價）", value=0.0, format="%.2f", key="m_price")
+        m_vwap = st.number_input("VWAP", value=0.0, format="%.2f", key="m_vwap")
+        m_atr = st.number_input("ATR（5分鐘）", value=0.0, format="%.3f", key="m_atr")
+        m_pdh = st.number_input("上面阻力／昨日高位 PDH（冇就入0）", value=0.0, format="%.2f", key="m_pdh")
+    with c2:
+        m_prev_open = st.number_input("前一支陰燭開市價", value=0.0, format="%.2f", key="m_prev_open")
+        m_prev_close = st.number_input("前一支陰燭收市價", value=0.0, format="%.2f", key="m_prev_close")
+        m_conf_open = st.number_input("確認陽燭開市價", value=0.0, format="%.2f", key="m_conf_open")
+        m_conf_close = st.number_input("確認陽燭收市價", value=0.0, format="%.2f", key="m_conf_close")
+        m_conf_low = st.number_input("確認陽燭最低位", value=0.0, format="%.2f", key="m_conf_low")
+
+    c3, c4 = st.columns(2)
+    with c3:
+        m_vol = st.number_input("確認燭成交量", value=0.0, format="%.0f", key="m_vol")
+        m_avg_vol = st.number_input("平均成交量", value=0.0, format="%.0f", key="m_avg_vol")
+    with c4:
+        m_risk = st.number_input("今次最多蝕幾多（HKD）", value=float(max_risk), format="%.0f", key="m_risk")
+        m_lot = st.number_input("每手股數（美股入1）", value=1, min_value=1, step=1, key="m_lot")
+
+    if st.button("核對，俾答案我", type="primary", key="manual_check"):
+        if min(m_price, m_vwap, m_atr, m_conf_low) <= 0:
+            st.warning("入齊即時價、VWAP、ATR 同確認燭最低位先")
+        else:
+            support_distance = m_price - m_conf_low
+            k_value = support_distance / m_atr if m_atr else 0
+            stop_price = m_price - support_distance
+            target_price = m_price + support_distance * 2
+            vol_ratio = m_vol / m_avg_vol if m_avg_vol else 0
+            engulfing = (m_conf_open < m_prev_close and m_conf_close > m_prev_open
+                         and m_conf_close > m_conf_open and m_prev_close < m_prev_open)
+            checks = [
+                ("價企喺VWAP之上", m_price > m_vwap),
+                ("回落到VWAP附近（0至0.75倍ATR）", 0 <= (m_price - m_vwap) / m_atr <= 0.75),
+                ("Bullish Engulfing完全包晒", engulfing),
+                ("成交量大過平均1.5倍", vol_ratio > 1.5),
+                ("k值1.0至2.0", 1.0 <= k_value <= 2.0),
+                ("目標喺阻力之前做到1:2", m_pdh <= 0 or target_price <= m_pdh),
+            ]
+            shares = int(m_risk / support_distance) if support_distance > 0 else 0
+            lots = shares // int(m_lot)
+            final_shares = lots * int(m_lot)
+
+            for label, passed in checks:
+                st.write(f"{'✅' if passed else '❌'} {label}")
+
+            fields = [
+                ("入場價上限", round(m_price, 2)), ("止蝕價", round(stop_price, 2)),
+                ("目標價（1:2）", round(target_price, 2)), ("k值", round(k_value, 2)),
+                ("成交量倍數", round(vol_ratio, 2)), ("支持距離", round(support_distance, 2)),
+                ("建議股數", final_shares), ("手數", lots),
+                ("預計最多蝕", round(final_shares * support_distance, 2)),
+                ("預計目標賺", round(final_shares * support_distance * 2, 2)),
+            ]
+            grid = "".join(
+                f'<div class="candidate-item"><div class="candidate-label">{label}</div>'
+                f'<div class="candidate-value">{value}</div></div>'
+                for label, value in fields
+            )
+            st.markdown(
+                f'<div class="candidate-card"><div class="candidate-ticker">核對結果</div>'
+                f'<div class="candidate-grid">{grid}</div></div>',
+                unsafe_allow_html=True,
+            )
+            if all(passed for _, passed in checks) and final_shares > 0:
+                st.success("齊條件：用限價單入，唔好追高過入場價上限；入場前預先set止蝕單。")
+            elif final_shares <= 0:
+                st.error("唔好入：一手股數已經超過你接受到嘅風險。")
+            else:
+                missing = "、".join(label for label, passed in checks if not passed)
+                st.warning(f"未齊條件，等等先。差：{missing}")
