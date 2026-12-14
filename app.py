@@ -3,9 +3,9 @@ import pandas as pd
 import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="Oppie T-Scanner v3", layout="wide")
-st.title("🚀 Oppie T-Scanner v3")
-st.caption("VWAP Pullback + 倉位計算 + 圖表 | 純教育工具 | 2026-12-14")
+st.set_page_config(page_title="Oppie T-Scanner v3.2", layout="wide")
+st.title("🚀 Oppie T-Scanner v3.2")
+st.caption("VWAP Pullback + 倉位計算 + 港股掃描 + 可刪除警報 | 純教育工具")
 
 st.sidebar.header("💰 帳戶設定")
 max_risk = st.sidebar.number_input("單筆最大風險 (HKD)", value=80, min_value=30, key="max_risk")
@@ -17,51 +17,64 @@ tab1, tab2, tab3, tab4 = st.tabs(["📡 掃描器", "🧮 倉位計算器", "�
 
 def fetch_data(ticker):
     try:
-        if market == "HK" and not ticker.endswith(".HK"):
-            ticker += ".HK"
-        if market == "US" and ".HK" in ticker:
-            ticker = ticker.replace(".HK", "")
-        stock = yf.Ticker(ticker)
+        t = ticker.strip().upper()
+        if market == "HK" and not t.endswith(".HK"):
+            t += ".HK"
+        if market == "US" and ".HK" in t:
+            t = t.replace(".HK", "")
+        stock = yf.Ticker(t)
         hist = stock.history(period="5d", interval="5m")
         today = stock.history(period="1d", interval="5m")
-        if hist.empty or today.empty: return None
+        if hist.empty or today.empty: 
+            return None
         price = round(today['Close'].iloc[-1], 2)
         vol = int(today['Volume'].iloc[-1])
         avg_vol = int(hist['Volume'].mean())
-        rvol = round(vol / avg_vol, 1) if avg_vol > 0 else 1.0
-        tr = pd.concat([(hist['High']-hist['Low']), abs(hist['High']-hist['Close'].shift()), abs(hist['Low']-hist['Close'].shift())], axis=1).max(axis=1)
+        rvol = round(vol / avg_vol, 2) if avg_vol > 0 else 1.0
+        tr = pd.concat([(hist['High']-hist['Low']), 
+                        abs(hist['High']-hist['Close'].shift()), 
+                        abs(hist['Low']-hist['Close'].shift())], axis=1).max(axis=1)
         atr = round(tr.rolling(14).mean().iloc[-1], 3)
         vwap = round((today['Close'] * today['Volume']).sum() / today['Volume'].sum(), 2)
-        return {'price': price, 'vwap': vwap, 'atr': atr, 'rvol': rvol, 'ticker': ticker}
+        return {'price': price, 'vwap': vwap, 'atr': atr, 'rvol': rvol, 'ticker': t}
     except:
         return None
 
 with tab1:
     st.subheader("🔍 掃描器")
-    watchlist = ["SFIX", "SMCI", "JBLU", "9988", "0700", "0005"]
+    if market == "US":
+        default_list = ["SFIX", "SMCI", "JBLU", "ARM", "NVDA"]
+    else:
+        default_list = ["0700", "9988", "2318", "0005", "0388", "1024"]
+    
+    st.info(f"目前市場：**{market}** | 預設掃描清單：{default_list}")
+    
     if st.button("開始掃描", type="primary", key="scan_btn"):
         results = []
-        for t in watchlist:
+        for t in default_list:
             d = fetch_data(t)
-            if d and d['rvol'] >= 2.0:
+            if d and d['rvol'] >= 1.8:
                 bias = "Long (VWAP Pullback)" if d['price'] > d['vwap'] else "Monitor"
                 results.append([d['ticker'], d['price'], d['vwap'], d['atr'], d['rvol'], bias])
+        
         if results:
             df = pd.DataFrame(results, columns=["Ticker", "現價", "VWAP", "ATR", "RVOL", "Bias"])
             st.dataframe(df, use_container_width=True, hide_index=True)
-            st.success("掃描完成。只做 RVOL 強 + Clean Setup")
+            st.success("掃描完成！只顯示 RVOL ≥ 1.8 的股票")
         else:
             st.info("暫無明顯高 RVOL 機會")
 
 with tab2:
     st.subheader("🧮 倉位計算器")
-    ticker_input = st.text_input("Ticker", "SFIX", key="calc_ticker")
-    ticker = ticker_input.upper().strip() if ticker_input else "SFIX"
+    ticker_input = st.text_input("Ticker", "0700", key="calc_ticker")
+    ticker = ticker_input.upper().strip()
     live = fetch_data(ticker)
     if live:
-        st.info(f"**即時**: ${live['price']} | VWAP ${live['vwap']} | RVOL {live['rvol']} | ATR {live['atr']}")
-    entry = st.number_input("計劃 Entry", value=live['price'] if live else 10.0, format="%.2f", key="entry_input")
-    atr = st.number_input("ATR(14)", value=live['atr'] if live else 0.35, format="%.3f", key="atr_input")
+        st.info(f"**即時**: {live['ticker']} | 現價 ${live['price']} | VWAP ${live['vwap']} | RVOL {live['rvol']} | ATR {live['atr']}")
+    
+    entry = st.number_input("計劃 Entry", value=live['price'] if live else 100.0, format="%.2f", key="entry_input")
+    atr = st.number_input("ATR(14)", value=live['atr'] if live else 2.5, format="%.3f", key="atr_input")
+    
     if st.button("計算倉位 + Levels", type="primary", key="calc_btn"):
         sl = round(entry - (atr * atr_multiplier), 2)
         risk_per_share = max(round(entry - sl, 3), 0.01)
@@ -72,12 +85,12 @@ with tab2:
             "項目": ["Entry", "Stop Loss", "Target", "股數", "單筆風險", "潛在利潤"],
             "數值": [f"${entry}", f"${sl}", f"${target}", f"{shares}股", f"HKD {max_risk}", f"HKD {profit}"]
         }))
-        st.success("已計算完成。嚴守止蝕！")
+        st.success("計算完成 • 嚴守止蝕！")
 
 with tab3:
     st.subheader("📈 5分鐘圖表 (VWAP)")
-    chart_input = st.text_input("輸入 Ticker 睇圖", "SFIX", key="chart_ticker")
-    ct = chart_input.upper().strip() if chart_input else "SFIX"
+    chart_input = st.text_input("輸入 Ticker 睇圖", "9988", key="chart_ticker")
+    ct = chart_input.upper().strip()
     if st.button("繪製圖表", key="plot_btn"):
         data = fetch_data(ct)
         if data:
@@ -89,38 +102,42 @@ with tab3:
                 fig = go.Figure()
                 fig.add_trace(go.Candlestick(x=hist.index, open=hist['Open'], high=hist['High'], low=hist['Low'], close=hist['Close'], name="K線"))
                 fig.add_trace(go.Scatter(x=hist.index, y=hist['VWAP'], line=dict(color='orange', width=2.5), name="VWAP"))
-                fig.update_layout(title=f"{data['ticker']} 5分鐘圖表", height=650, xaxis_rangeslider_visible=False)
+                fig.update_layout(title=f"{data['ticker']} 5分鐘圖表 (VWAP)", height=650, xaxis_rangeslider_visible=False)
                 st.plotly_chart(fig, use_container_width=True)
 
 with tab4:
     st.subheader("🛎️ Alert Manager")
     if 'alerts' not in st.session_state:
         st.session_state.alerts = []
-    col1, col2 = st.columns(2)
+    
+    col1, col2 = st.columns([2, 2])
     with col1:
-        alert_input = st.text_input("Ticker", "SFIX", key="alert_ticker")
-        a_ticker = alert_input.upper().strip() if alert_input else "SFIX"
+        alert_input = st.text_input("Ticker", "9988", key="alert_ticker")
+        a_ticker = alert_input.upper().strip()
     with col2:
         cond = st.selectbox("條件", ["Price >", "Price <", "RVOL >", "Near VWAP"], key="alert_condition")
-    val = st.number_input("目標值", value=5.0, format="%.2f", key="alert_value")
+    val = st.number_input("目標值", value=100.0, format="%.2f", key="alert_value")
+    
     if st.button("新增警報", key="add_alert_btn"):
         st.session_state.alerts.append({"ticker": a_ticker, "condition": cond, "value": val})
         st.success(f"已加入 {a_ticker} {cond} {val}")
-    if st.button("檢查所有警報", key="check_alert_btn"):
-        triggered = []
-        for alert in st.session_state.alerts:
-            d = fetch_data(alert["ticker"])
-            if d:
-                if (alert["condition"] == "Price >" and d["price"] > alert["value"]) or \
-                   (alert["condition"] == "Price <" and d["price"] < alert["value"]) or \
-                   (alert["condition"] == "RVOL >" and d["rvol"] > alert["value"]) or \
-                   (alert["condition"] == "Near VWAP" and abs(d["price"] - d["vwap"]) < 0.08):
-                    triggered.append(f"🚨 {alert['ticker']} 已觸發！ 現價 {d['price']}")
-        if triggered:
-            for t in triggered:
-                st.error(t)
-            st.balloons()
-        else:
-            st.success("全部警報未觸發")
+    
+    st.subheader("已設定警報")
+    if st.session_state.alerts:
+        for i, alert in enumerate(st.session_state.alerts):
+            col_a, col_b = st.columns([4, 1])
+            with col_a:
+                st.write(f"{alert['ticker']} | {alert['condition']} {alert['value']}")
+            with col_b:
+                if st.button("🗑️", key=f"delete_{i}"):
+                    st.session_state.alerts.pop(i)
+                    st.rerun()
+    else:
+        st.info("仲未有警報")
+    
+    if st.button("清除所有警報", key="clear_all"):
+        st.session_state.alerts.clear()
+        st.success("已清除所有警報")
+        st.rerun()
 
-st.caption("**免責聲明**：純教育用途 • 請 Paper Trade 練習 • 日內交易風險極高")
+st.caption("**免責聲明**：純教育用途 • 請 Paper Trade 練習 • 交易有風險")
