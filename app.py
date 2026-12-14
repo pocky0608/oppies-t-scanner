@@ -4,11 +4,13 @@ import yfinance as yf
 import plotly.graph_objects as go
 import re
 import time
+import json
+import os
 from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 import streamlit.components.v1 as components
 
-st.set_page_config(page_title="Oppie T-Scanner v5.1", layout="wide")
+st.set_page_config(page_title="財自大計", layout="wide")
 
 # ====================== 日系簡約手繪風版面 ======================
 st.markdown(
@@ -258,6 +260,38 @@ st.markdown(
     }
     .oppie-hero-icon svg { width: 2.15rem; height: 2.15rem; }
 
+    .candidate-card {
+        background: #fffdf7;
+        border: 1.8px solid var(--line);
+        border-radius: 22px 17px 23px 16px;
+        box-shadow: 5px 6px 0 rgba(47,42,38,.07);
+        padding: 1rem 1.1rem;
+        margin: .85rem 0;
+    }
+    .candidate-ticker {
+        display: inline-block;
+        font-family: "Zen Maru Gothic", "Noto Sans TC", sans-serif;
+        font-size: 1.45rem; font-weight: 900;
+        background: #fff; border: 1.8px solid var(--ink);
+        border-radius: 15px 12px 16px 11px;
+        box-shadow: 3px 3px 0 rgba(232,162,162,.55);
+        padding: .18rem .75rem; margin-bottom: .75rem;
+        transform: rotate(-.7deg);
+    }
+    .candidate-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: .65rem;
+    }
+    .candidate-item {
+        background: rgba(247,241,229,.72);
+        border: 1.4px dashed var(--line);
+        border-radius: 15px 12px 16px 11px;
+        padding: .55rem .7rem;
+    }
+    .candidate-label { color: var(--muted); font-size: .82rem; font-weight: 700; }
+    .candidate-value { font-size: 1.08rem; font-weight: 800; margin-top: .12rem; word-break: break-word; }
+
     hr {
         border: none;
         border-top: 2px dashed var(--line);
@@ -274,7 +308,7 @@ st.markdown(
 
     <div class="oppie-hero">
         <div class="oppie-kicker">OPPIE NOTEBOOK ・ 手帳模式</div>
-        <div class="oppie-title"><span class="oppie-hero-icon"><svg viewBox="0 0 24 24" fill="none" stroke="#2f2a26" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15c5-3.5 7-8.5 7-13-4.5 0-9.5 2-13 7l-3 7 7-3c.7.7 1.3 1.3 2 2Z" fill="#fff4f4"/><circle cx="14.5" cy="9.5" r="2" fill="#bcd3e8"/><path d="M5 15c-1.5.5-2.5 2-3 4 2-.5 3.5-1.5 4-3M9 19c.5 1.5 2 2.5 4 3-.5-2-1.5-3.5-3-4" fill="#f4c95d"/></svg></span>Oppie T-Scanner v5.1</div>
+        <div class="oppie-title"><span class="oppie-hero-icon"><svg viewBox="0 0 24 24" fill="none" stroke="#2f2a26" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15c5-3.5 7-8.5 7-13-4.5 0-9.5 2-13 7l-3 7 7-3c.7.7 1.3 1.3 2 2Z" fill="#fff4f4"/><circle cx="14.5" cy="9.5" r="2" fill="#bcd3e8"/><path d="M5 15c-1.5.5-2.5 2-3 4 2-.5 3.5-1.5 4-3M9 19c.5 1.5 2 2.5 4 3-.5-2-1.5-3.5-3-4" fill="#f4c95d"/></svg></span>財自大計</div>
         <div class="oppie-subtitle">自動全市場掃描（加大股票池）＋ 修復市場選擇器 ＋ 潛在爆升候選</div>
         <div class="oppie-note">純教育工具・慢慢睇，唔好追住個市跑</div>
     </div>
@@ -323,7 +357,7 @@ max_risk = st.sidebar.number_input("單筆最大風險 (HKD)", value=80, min_val
 atr_multiplier = st.sidebar.slider("止蝕 ATR 倍數", 0.8, 1.5, 1.0, 0.1)
 rr_target = st.sidebar.slider("目標 R:R", 1.5, 3.0, 2.0, 0.1)
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["自動掃描器", "潛在爆升候選", "倉位計算器", "互動圖表", "Alert", "有重磅消息爆升"])
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["自動掃描器", "潛在爆升候選", "倉位計算器", "互動圖表", "Alert", "有重磅消息爆升", "每日掃描紀錄"])
 
 def fetch_data(ticker, market_choice):
     try:
@@ -350,6 +384,83 @@ def fetch_data(ticker, market_choice):
     except:
         return None
 
+
+
+# ====================== 每日掃描紀錄：預計 vs 實際結果 ======================
+SCAN_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daily_scan_log.json")
+
+def load_scan_log():
+    try:
+        with open(SCAN_LOG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return st.session_state.get("scan_log", [])
+
+def save_scan_log(records):
+    st.session_state.scan_log = records
+    try:
+        with open(SCAN_LOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(records, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass  # Streamlit Cloud 檔案系統可能係暫存，session 內仍會保留
+
+def log_scan(market_name, source, ticker, scan_price, prediction, target=None, stop=None):
+    """每日掃描完記錄每隻掃描過嘅股票；同一日同一來源同一代碼只保留最新一次。"""
+    if scan_price is None:
+        return
+    today = datetime.now(ZoneInfo("Asia/Hong_Kong")).strftime("%Y-%m-%d")
+    records = load_scan_log()
+    records = [r for r in records if not (
+        r.get("日期") == today and r.get("市場") == market_name
+        and r.get("來源") == source and r.get("代碼") == ticker
+    )]
+    records.append({
+        "日期": today, "市場": market_name, "來源": source, "代碼": ticker,
+        "掃描價": round(float(scan_price), 2), "預計結果": prediction,
+        "目標價": target, "止蝕價": stop,
+        "實際開市價": None, "實際收市價": None, "實際升幅%": None,
+        "吻唔吻合": "待更新",
+    })
+    save_scan_log(records)
+
+def update_scan_results():
+    """每日更新：用掃描日之後第一個交易日開市/收市，核對預計結果。"""
+    records = load_scan_log()
+    today = datetime.now(ZoneInfo("Asia/Hong_Kong")).date()
+    for r in records:
+        if r.get("吻唔吻合") not in (None, "待更新"):
+            continue
+        try:
+            scan_date = datetime.strptime(r["日期"], "%Y-%m-%d").date()
+            if scan_date >= today:
+                continue
+            hist = yf.Ticker(r["代碼"]).history(period="1mo", interval="1d")
+            if hist.empty:
+                continue
+            hist_dates = [d.date() for d in pd.to_datetime(hist.index)]
+            future = [(d, row) for d, row in zip(hist_dates, hist.itertuples()) if d > scan_date]
+            if not future:
+                continue
+            _, row = future[0]
+            actual_open, actual_close = float(row.Open), float(row.Close)
+            scan_price = float(r["掃描價"])
+            actual_change = (actual_close / scan_price - 1) * 100
+            gap_change = (actual_open / scan_price - 1) * 100
+            r["實際開市價"] = round(actual_open, 2)
+            r["實際收市價"] = round(actual_close, 2)
+            r["實際升幅%"] = round(actual_change, 2)
+            prediction = r.get("預計結果", "")
+            if "高開2%" in prediction:
+                r["吻唔吻合"] = "吻合" if gap_change >= 2 else "唔吻合"
+            elif "無訊號" in prediction:
+                r["吻唔吻合"] = "吻合" if abs(actual_change) < 2 else "唔吻合"
+            else:
+                r["吻唔吻合"] = "吻合" if actual_change > 0 else "唔吻合"
+        except Exception:
+            continue
+    save_scan_log(records)
+    return records
 
 # ====================== 新增：港股翌日爆升 / 美股重磅消息掃描 ======================
 HK_BREAKOUT_POOL = ["0700","9988","2318","0388","0005","1299","3690","9618","1024","9888","1810","1211","9999","6869","2382","3968","1398","3988","0001","0016","0285","0669","2020","2269","9961","9688","0788","2018","1347","1119","6690","9626","0981","2025","9992","1038","0175","0288","0386","0002","0823","1113","6881","9997"]
@@ -580,7 +691,8 @@ def browser_notify(title, body):
 # ====================== Tab 1: 自動掃描器 ======================
 with tab1:
     section_title("radar", "自動全市場掃描器")
-    st.caption(f"**目前市場：{market}** | 程式自動掃描大量活躍股票並篩選")
+    with st.expander("查看掃描條件", expanded=False):
+        st.caption(f"**目前市場：{market}** | 程式自動掃描大量活躍股票並篩選")
 
     if market == "HK":
         stock_pool = ["0700","9988","2318","0388","0005","1299","3690","9618","1024","9888","1810","1211","9999","6869","2382","3968","1398","3988","0001","0016","0285","0669","2020","2269","9961","9688","0788","2018","1347","1119","6690","9626","0981","2025","9992","1038","0175","0288","0386","0002","0823","1113","6881","9997"]
@@ -594,6 +706,10 @@ with tab1:
             results = []
             for t in stock_pool:
                 data = fetch_data(t, market)
+                if data:
+                    matched = data['rvol'] >= 1.7 and data['price'] > data['vwap']
+                    log_scan(market, "自動掃描器", data['ticker'], data['price'],
+                             "Long Bias，預計上升" if matched else "無訊號，預計唔會大升")
                 if data and data['rvol'] >= 1.7 and data['price'] > data['vwap']:
                     bias = "Strong Long Bias" if data['change_pct'] > 1.0 else "Long Bias"
                     results.append([data['ticker'], data['price'], data['vwap'], data['atr'], data['rvol'], data['change_pct'], bias])
@@ -609,9 +725,10 @@ with tab1:
 # ====================== Tab 2: 潛在爆升候選 ======================
 with tab2:
     section_title("flame", "潛在翌日爆升候選（港股）")
-    st.caption("每日14:45掃描：單日升幅2-6%（撇除已升10%+）｜成交額 ≥ 過去5日平均1.5倍｜股價在5日線之上｜最近3日有回調再升｜14:00後由低位反彈、尾盤買入盤增強")
     hk_now = datetime.now(ZoneInfo("Asia/Hong_Kong"))
-    st.info(f"香港時間 {hk_now:%H:%M}｜建議14:45後掃描，結果會俾埋翌日高開2%+機會、建議買入時間/價、止盈止蝕（教育估算，唔係保證）")
+    with st.expander("查看掃描條件", expanded=False):
+        st.caption("每日14:45掃描：單日升幅2-6%（撇除已升10%+）｜成交額 ≥ 過去5日平均1.5倍｜股價在5日線之上｜最近3日有回調再升｜14:00後由低位反彈、尾盤買入盤增強")
+        st.info(f"香港時間 {hk_now:%H:%M}｜建議14:45後掃描，結果會俾埋翌日高開2%+機會、建議買入時間/價、止盈止蝕（教育估算，唔係保證）")
 
     if st.button("掃描港股翌日爆升候選", type="primary"):
         with st.spinner("正在掃描港股候選，請稍候..."):
@@ -620,9 +737,34 @@ with tab2:
                 data = fetch_hk_next_day_candidate(t)
                 if data:
                     results.append(data)
+                    log_scan("HK", "潛在爆升候選", data["代碼"], data["現價"],
+                             "預計翌日高開2%以上", data["止盈"], data["止蝕"])
+                else:
+                    basic = fetch_data(t, "HK")
+                    if basic:
+                        log_scan("HK", "潛在爆升候選", basic['ticker'], basic['price'],
+                                 "無訊號，預計唔會大升")
         if results:
-            df = pd.DataFrame(results).sort_values("機會評分", ascending=False).reset_index(drop=True)
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            results = sorted(results, key=lambda x: x["機會評分"], reverse=True)
+            for item in results:
+                fields = [
+                    ("現價", item["現價"]), ("升幅%", item["升幅%"]),
+                    ("成交額倍數", item["成交額倍數"]), ("MA5", item["MA5"]),
+                    ("14:00後反彈%", item["14:00後反彈%"]), ("尾盤量比", item["尾盤量比"]),
+                    ("翌日高開2%+機會", item["翌日高開2%+機會"]), ("機會評分", item["機會評分"]),
+                    ("建議買入時間", item["建議買入時間"]), ("建議買入價", item["建議買入價"]),
+                    ("止盈", item["止盈"]), ("止蝕", item["止蝕"]),
+                ]
+                grid = "".join(
+                    f'<div class="candidate-item"><div class="candidate-label">{label}</div>'
+                    f'<div class="candidate-value">{value}</div></div>'
+                    for label, value in fields
+                )
+                st.markdown(
+                    f'<div class="candidate-card"><div class="candidate-ticker">{item["代碼"]}</div>'
+                    f'<div class="candidate-grid">{grid}</div></div>',
+                    unsafe_allow_html=True,
+                )
             st.success(f"找到 {len(results)} 隻最有機會翌日高開2%+嘅候選 • 請結合風險管理使用")
         else:
             st.info("暫時未有同時符合全部條件嘅港股候選")
@@ -709,8 +851,9 @@ with tab5:
 # ====================== Tab 6: 有重磅消息爆升（美股） ======================
 with tab6:
     section_title("bell", "有重磅消息爆升（美股）")
-    st.caption("盤前04:00-09:30 ET｜股價>5美元、升幅>8%、盤前量>昨日全日50%｜市值<150億、流通盤<1億｜首5分鐘量>過去5日平均首5分鐘x3｜價格企上20日線15%以上｜新聞含 Bloomberg / advanced talks / all-cash / $XX billion / acquisition")
-    st.warning("自動掃描只會喺呢個 app 開住嗰陣運作，通知係瀏覽器通知；app 閂咗或者電話鎖屏清走頁面，就唔會收到真正手機 Push。要閂app都響，需要另外接 Push 服務同後台伺服器。")
+    with st.expander("查看掃描條件", expanded=False):
+        st.caption("盤前04:00-09:30 ET｜股價>5美元、升幅>8%、盤前量>昨日全日50%｜市值<150億、流通盤<1億｜首5分鐘量>過去5日平均首5分鐘x3｜價格企上20日線15%以上｜新聞含 Bloomberg / advanced talks / all-cash / $XX billion / acquisition")
+        st.warning("自動掃描只會喺呢個 app 開住嗰陣運作，通知係瀏覽器通知；app 閂咗或者電話鎖屏清走頁面，就唔會收到真正手機 Push。要閂app都響，需要另外接 Push 服務同後台伺服器。")
 
     auto_scan = st.checkbox("自動背後掃描（app開住時）", value=False, key="us_news_auto_scan")
     scan_interval = st.slider("自動掃描間隔（秒）", 60, 900, 300, 60, key="us_news_scan_interval")
@@ -728,6 +871,13 @@ with tab6:
                 data = fetch_us_heavy_news_candidate(t)
                 if data:
                     results.append(data)
+                    log_scan("US", "有重磅消息爆升", data["代碼"], data["現價"],
+                             "重磅消息，預計上升" if data["標記"] == "重磅" else "有消息放量，預計上升")
+                else:
+                    basic = fetch_data(t, "US")
+                    if basic:
+                        log_scan("US", "有重磅消息爆升", basic['ticker'], basic['price'],
+                                 "無訊號，預計唔會大升")
         st.session_state.us_news_results = results
         if results:
             heavy = [r for r in results if r["標記"] == "重磅"]
@@ -749,3 +899,58 @@ with tab6:
         st.caption(f"自動掃描開住：每 {scan_interval} 秒掃一次（app要保持開啟）")
         time.sleep(scan_interval)
         st.rerun()
+
+
+# ====================== Tab 7: 每日掃描紀錄 ======================
+with tab7:
+    section_title("chart", "每日掃描紀錄")
+    with st.expander("查看紀錄說明", expanded=False):
+        st.caption("凡每日掃描完（自動掃描器／港股潛在爆升候選／美股有重磅消息爆升），會列出掃描咗嘅股票、預計結果，同之後實際開市/收市吻唔吻合。㩒「每日更新結果」會用掃描日之後第一個交易日數據核對。紀錄會存入 daily_scan_log.json；如果部署平台檔案系統係暫存，重新部署後舊紀錄可能會消失。")
+
+    if st.button("每日更新結果", type="primary", key="update_scan_log"):
+        with st.spinner("正在更新實際結果，請稍候..."):
+            update_scan_results()
+        st.success("已更新實際結果")
+
+    records = load_scan_log()
+    if records:
+        df = pd.DataFrame(records).sort_values(["日期", "市場", "來源", "代碼"], ascending=[False, True, True, True])
+        dates = ["全部"] + sorted(df["日期"].unique().tolist(), reverse=True)
+        chosen_date = st.selectbox("選擇日期", dates, key="scan_log_date")
+        if chosen_date != "全部":
+            df = df[df["日期"] == chosen_date]
+
+        finished = df[df["吻唔吻合"].isin(["吻合", "唔吻合"])]
+        if len(finished):
+            hit_rate = (finished["吻唔吻合"] == "吻合").mean() * 100
+            st.info(f"已核對 {len(finished)} 隻｜吻合 {(finished['吻唔吻合'] == '吻合').sum()} 隻｜吻合率 {hit_rate:.1f}%")
+        else:
+            st.info("暫時未有已核對結果；掃描日之後第一個交易日再㩒「每日更新結果」")
+
+        for _, item in df.iterrows():
+            fields = [
+                ("日期", item["日期"]), ("市場", item["市場"]), ("來源", item["來源"]),
+                ("掃描價", item["掃描價"]), ("預計結果", item["預計結果"]),
+                ("目標價", item["目標價"]), ("止蝕價", item["止蝕價"]),
+                ("實際開市價", item["實際開市價"]), ("實際收市價", item["實際收市價"]),
+                ("實際升幅%", item["實際升幅%"]), ("吻唔吻合", item["吻唔吻合"]),
+            ]
+            grid = "".join(
+                f'<div class="candidate-item"><div class="candidate-label">{label}</div>'
+                f'<div class="candidate-value">{value if pd.notna(value) else "待更新"}</div></div>'
+                for label, value in fields
+            )
+            st.markdown(
+                f'<div class="candidate-card"><div class="candidate-ticker">{item["代碼"]}</div>'
+                f'<div class="candidate-grid">{grid}</div></div>',
+                unsafe_allow_html=True,
+            )
+
+        st.download_button(
+            "下載掃描紀錄 CSV",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="daily_scan_log.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("暫時未有掃描紀錄；去其他 Tab 掃描一次，呢度就會自動列出")
