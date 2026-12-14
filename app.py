@@ -7,6 +7,7 @@ import time
 import json
 import os
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 import streamlit.components.v1 as components
@@ -474,15 +475,14 @@ def fetch_eastmoney_live(ticker, market_choice):
         secids = [f"116.{code.zfill(5)}"]
     else:
         secids = [f"105.{code}", f"106.{code}", f"107.{code}"]
-    hosts = ["82.push2.eastmoney.com", "91.push2.eastmoney.com",
-             "48.push2.eastmoney.com", "push2delay.eastmoney.com"]
+    hosts = ["82.push2.eastmoney.com", "91.push2.eastmoney.com"]
     for secid in secids:
         for host in hosts:
             try:
                 url = (f"https://{host}/api/qt/stock/get?secid={secid}"
                        "&fields=f43,f57,f58,f59,f60,f86")
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=3) as resp:
+                with urllib.request.urlopen(req, timeout=2) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                 data = payload.get("data") or {}
                 raw, scale = data.get("f43"), data.get("f59")
@@ -854,59 +854,71 @@ with tab1:
     auto_refresh = st.checkbox("每60秒自動重新掃描（app要開住）", value=False, key="auto_refresh_scan")
 
     if st.button("掃描整個市場", type="primary") or auto_refresh:
-        with st.spinner("正在掃描整個市場，請稍候..."):
-            results = []
-            for t in stock_pool:
-                data = fetch_data(t, market)
+        results = []
+        progress = st.progress(0, text="正在掃描，請稍候...")
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = {executor.submit(fetch_data, t, market): t for t in stock_pool}
+            for future in as_completed(futures):
+                done_count += 1
+                progress.progress(done_count / len(stock_pool),
+                                  text=f"正在掃描 {done_count}/{len(stock_pool)} 隻，請稍候...")
+                try:
+                    data = future.result()
+                except Exception:
+                    data = None
                 if data:
                     matched = data['rvol'] >= 1.7 and data['price'] > data['vwap']
                     log_scan(market, "自動掃描器", data['ticker'], data['price'],
                              "Long Bias，預計上升" if matched else "無訊號，預計唔會大升")
-                if data and data['rvol'] >= 1.7 and data['price'] > data['vwap']:
-                    bias = "Strong Long Bias" if data['change_pct'] > 1.0 else "Long Bias"
-                    results.append({**data, 'bias': bias})
+                    if matched:
+                        bias = "Strong Long Bias" if data['change_pct'] > 1.0 else "Long Bias"
+                        results.append({**data, 'bias': bias})
+        progress.empty()
 
+        if results:
+            # 齊做T條件排最前，其次差最少項，再睇RVOL；原本入選條件冇改
+            results = sorted(results, key=lambda x: (x.get('t_status') != '齊條件，富途核實先入', -x.get('t_score', 0), -x['rvol']))
+            if only_t_ready:
+                results = [x for x in results if x.get('t_status') == '齊條件，富途核實先入']
+            st.caption("現價用東方財富即時價（約延遲十幾秒，卡片會寫報價時間；攞唔到先用Yahoo）。VWAP、ATR、吞沒燭同成交量仍然用Yahoo 5分鐘數據，可能延遲約15分鐘。齊條件都唔係保證，落單前喺富途核對即時價，預先set止蝕單。")
+            for item in results:
+                fields = [
+                    ("做T狀態", item.get('t_status', '資料不足')),
+                    ("差咩", item.get('t_missing', '')),
+                    ("現價", item['price']), ("數據來源", item.get('price_source', '')),
+                    ("報價時間", item.get('quote_time', '')), ("VWAP", item['vwap']),
+                    ("離VWAP（ATR倍數）", item.get('vwap_distance_atr')),
+                    ("ATR", item['atr']), ("RVOL", item['rvol']), ("確認燭量比", item.get('t_volume_ratio')),
+                    ("日升幅%", item.get('day_change_pct')),
+                    ("5分鐘升幅%", item['change_pct']),
+                    ("確認燭", item.get('confirmation', '未有')),
+                    ("k值", item.get('k')), ("PDH（上日高位）", item.get('pdh')),
+                    ("參考止蝕", item.get('t_stop')), ("參考目標（1:2）", item.get('t_target')),
+                    ("Bias", item['bias']),
+                ]
+                grid = "".join(
+                    f'<div class="candidate-item"><div class="candidate-label">{label}</div>'
+                    f'<div class="candidate-value">{value}</div></div>'
+                    for label, value in fields
+                )
+                st.markdown(
+                    f'<div class="candidate-card"><div class="candidate-ticker">{item["ticker"]}</div>'
+                    f'<div class="candidate-grid">{grid}</div></div>',
+                    unsafe_allow_html=True,
+                )
             if results:
-                # 齊做T條件排最前，其次差最少項，再睇RVOL；原本入選條件冇改
-                results = sorted(results, key=lambda x: (x.get('t_status') != '齊條件，富途核實先入', -x.get('t_score', 0), -x['rvol']))
-                if only_t_ready:
-                    results = [x for x in results if x.get('t_status') == '齊條件，富途核實先入']
-                st.caption("現價用東方財富即時價（約延遲十幾秒，卡片會寫報價時間；攞唔到先用Yahoo）。VWAP、ATR、吞沒燭同成交量仍然用Yahoo 5分鐘數據，可能延遲約15分鐘。齊條件都唔係保證，落單前喺富途核對即時價，預先set止蝕單。")
-                for item in results:
-                    fields = [
-                        ("做T狀態", item.get('t_status', '資料不足')),
-                        ("差咩", item.get('t_missing', '')),
-                        ("現價", item['price']), ("數據來源", item.get('price_source', '')),
-                        ("報價時間", item.get('quote_time', '')), ("VWAP", item['vwap']),
-                        ("離VWAP（ATR倍數）", item.get('vwap_distance_atr')),
-                        ("ATR", item['atr']), ("RVOL", item['rvol']), ("確認燭量比", item.get('t_volume_ratio')),
-                        ("日升幅%", item.get('day_change_pct')),
-                        ("5分鐘升幅%", item['change_pct']),
-                        ("確認燭", item.get('confirmation', '未有')),
-                        ("k值", item.get('k')), ("PDH（上日高位）", item.get('pdh')),
-                        ("參考止蝕", item.get('t_stop')), ("參考目標（1:2）", item.get('t_target')),
-                        ("Bias", item['bias']),
-                    ]
-                    grid = "".join(
-                        f'<div class="candidate-item"><div class="candidate-label">{label}</div>'
-                        f'<div class="candidate-value">{value}</div></div>'
-                        for label, value in fields
-                    )
-                    st.markdown(
-                        f'<div class="candidate-card"><div class="candidate-ticker">{item["ticker"]}</div>'
-                        f'<div class="candidate-grid">{grid}</div></div>',
-                        unsafe_allow_html=True,
-                    )
-                if results:
-                    st.success(f"掃描完成！顯示 {len(results)} 隻" + ("做T checklist達標" if only_t_ready else "符合原本RVOL/VWAP條件的候選"))
-                else:
-                    st.warning("暫時未有做T checklist達標嘅股票；可以取消「只顯示做T checklist達標」睇差幾多項")
+                st.success(f"掃描完成！顯示 {len(results)} 隻" + ("做T checklist達標" if only_t_ready else "符合原本RVOL/VWAP條件的候選"))
             else:
-                st.warning("今日暫無 RVOL ≥ 1.7 且高於 VWAP 的強勢股票")
+                st.warning("暫時未有做T checklist達標嘅股票；可以取消「只顯示做T checklist達標」睇差幾多項")
+        else:
+            st.warning("今日暫無 RVOL ≥ 1.7 且高於 VWAP 的強勢股票")
 
     if auto_refresh:
-        time.sleep(60)
-        st.rerun()
+        components.html(
+            "<script>setTimeout(function(){window.parent.location.reload();}, 60000);</script>",
+            height=0,
+        )
 
 # ====================== Tab 2: 潛在爆升候選 ======================
 with tab2:
