@@ -2,6 +2,11 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 import plotly.graph_objects as go
+import re
+import time
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Oppie T-Scanner v5.1", layout="wide")
 
@@ -318,7 +323,7 @@ max_risk = st.sidebar.number_input("單筆最大風險 (HKD)", value=80, min_val
 atr_multiplier = st.sidebar.slider("止蝕 ATR 倍數", 0.8, 1.5, 1.0, 0.1)
 rr_target = st.sidebar.slider("目標 R:R", 1.5, 3.0, 2.0, 0.1)
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["自動掃描器", "潛在爆升候選", "倉位計算器", "互動圖表", "Alert"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["自動掃描器", "潛在爆升候選", "倉位計算器", "互動圖表", "Alert", "有重磅消息爆升"])
 
 def fetch_data(ticker, market_choice):
     try:
@@ -344,6 +349,233 @@ def fetch_data(ticker, market_choice):
         return {'ticker': t, 'price': price, 'vwap': vwap, 'atr': atr, 'rvol': rvol, 'change_pct': change_pct}
     except:
         return None
+
+
+# ====================== 新增：港股翌日爆升 / 美股重磅消息掃描 ======================
+HK_BREAKOUT_POOL = ["0700","9988","2318","0388","0005","1299","3690","9618","1024","9888","1810","1211","9999","6869","2382","3968","1398","3988","0001","0016","0285","0669","2020","2269","9961","9688","0788","2018","1347","1119","6690","9626","0981","2025","9992","1038","0175","0288","0386","0002","0823","1113","6881","9997"]
+US_NEWS_POOL = ["NVDA","TSLA","SMCI","ARM","PLTR","COIN","MSTR","AMD","DELL","MU","META","AAPL","GOOGL","AMZN","MSFT","NFLX","AVGO","CRWD","SNOW","DDOG","RIVN","SOFI","HOOD","ROKU","UPST","INTC","QCOM","AMAT","KLAC","ASML","TQQQ","SPY","IWM","QQQ"]
+NEWS_KEYWORDS = ["bloomberg", "advanced talks", "all-cash", "acquisition"]
+
+def _atr_from_hist(hist, period=14):
+    if hist is None or len(hist) < 2:
+        return None
+    tr = pd.concat([
+        hist['High'] - hist['Low'],
+        abs(hist['High'] - hist['Close'].shift()),
+        abs(hist['Low'] - hist['Close'].shift()),
+    ], axis=1).max(axis=1)
+    atr = tr.rolling(period).mean().iloc[-1]
+    return None if pd.isna(atr) else float(atr)
+
+def fetch_hk_next_day_candidate(ticker):
+    """港股 14:45 翌日高開候選：升幅、成交額、5日線、近3日回調再升、14:00後反彈。"""
+    try:
+        symbol = ticker.strip().upper()
+        if not symbol.endswith(".HK"):
+            symbol += ".HK"
+        stock = yf.Ticker(symbol)
+        daily = stock.history(period="1mo", interval="1d")
+        intraday = stock.history(period="1d", interval="5m")
+        if len(daily) < 8 or intraday.empty:
+            return None
+
+        price = float(intraday['Close'].iloc[-1])
+        prev_close = float(daily['Close'].iloc[-2])
+        change_pct = (price / prev_close - 1) * 100
+        if not (2 <= change_pct <= 6):  # 同時撇除已升10%+
+            return None
+
+        # 成交額：今日累計成交額 vs 過去5個交易日平均成交額
+        today_turnover = float((intraday['Close'] * intraday['Volume']).sum())
+        past_turnover = (daily['Close'].iloc[-6:-1] * daily['Volume'].iloc[-6:-1]).mean()
+        turnover_ratio = today_turnover / past_turnover if past_turnover else 0
+        if turnover_ratio < 1.5:
+            return None
+
+        # 股價在5日線（MA5）之上
+        ma5 = float(daily['Close'].tail(5).mean())
+        if price <= ma5:
+            return None
+
+        # 最近3日有回調再升：近3日曾跌，今日收復並升穿前一日收市
+        recent = daily.tail(4)
+        had_pullback = bool((recent['Close'].pct_change().iloc[1:-1] < 0).any()) or float(recent['Low'].iloc[-3:-1].min()) < float(recent['Close'].iloc[-4])
+        rising_again = price > prev_close and price > float(recent['Close'].iloc[-3])
+        if not (had_pullback and rising_again):
+            return None
+
+        # 14:00後由低位反彈，尾盤買入盤增強（以尾段價量作代理指標）
+        idx = pd.to_datetime(intraday.index)
+        if idx.tz is not None:
+            idx = idx.tz_convert("Asia/Hong_Kong")
+        afternoon = intraday[idx.time >= dtime(14, 0)]
+        if len(afternoon) < 3:
+            return None
+        afternoon_low = float(afternoon['Low'].min())
+        rebound_pct = (price / afternoon_low - 1) * 100 if afternoon_low else 0
+        tail = afternoon.tail(6)       # 最近約30分鐘
+        earlier = afternoon.head(max(len(afternoon) - 6, 1))
+        tail_volume_rate = float(tail['Volume'].mean())
+        earlier_volume_rate = float(earlier['Volume'].mean()) if len(earlier) else tail_volume_rate
+        buying_strength = tail_volume_rate / earlier_volume_rate if earlier_volume_rate else 0
+        tail_rising = price >= float(tail['Close'].iloc[0])
+        if rebound_pct <= 0 or not tail_rising or buying_strength < 1.0:
+            return None
+
+        atr = _atr_from_hist(stock.history(period="5d", interval="5m")) or price * 0.02
+        stop_loss = round(price - atr * atr_multiplier, 2)
+        risk = max(price - stop_loss, 0.01)
+        take_profit = round(price + risk * rr_target, 2)
+
+        # 翌日高開2%以上機會評分（教育用估算，唔係保證）
+        score = 0
+        score += 25 if 3 <= change_pct <= 5 else 15
+        score += 25 if turnover_ratio >= 2 else 15
+        score += 20 if rebound_pct >= 1 else 10
+        score += 20 if buying_strength >= 1.5 else 10
+        score += 10 if price > ma5 * 1.01 else 5
+        gap_chance = "高" if score >= 80 else "中高" if score >= 65 else "中"
+
+        return {
+            "代碼": symbol, "現價": round(price, 2), "升幅%": round(change_pct, 2),
+            "成交額倍數": round(turnover_ratio, 2), "MA5": round(ma5, 2),
+            "14:00後反彈%": round(rebound_pct, 2), "尾盤量比": round(buying_strength, 2),
+            "翌日高開2%+機會": gap_chance, "機會評分": score,
+            "建議買入時間": "14:45-15:30，企穩尾盤高位先入",
+            "建議買入價": round(price, 2), "止盈": take_profit, "止蝕": stop_loss,
+        }
+    except Exception:
+        return None
+
+def _news_text_and_source(item):
+    content = item.get("content", item) if isinstance(item, dict) else {}
+    title = content.get("title") or item.get("title", "")
+    summary = content.get("summary") or item.get("summary", "")
+    provider = content.get("provider") or {}
+    source = provider.get("displayName") if isinstance(provider, dict) else ""
+    source = source or item.get("publisher", "") or "Yahoo Finance"
+    link = ""
+    canonical = content.get("canonicalUrl") or {}
+    if isinstance(canonical, dict):
+        link = canonical.get("url", "")
+    link = link or item.get("link", "")
+    return f"{title} {summary}".strip(), source, link
+
+def _extract_rumour_price(text, shares_outstanding=None):
+    # 先搵每股交易價，例如 $120 per share / $120 a share
+    m = re.search(r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*(?:per share|a share|/share)", text, re.I)
+    if m:
+        return float(m.group(1)), "每股傳聞價"
+    # 再搵總交易額，例如 $XX billion，再用流通股數粗算每股價
+    m = re.search(r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*billion", text, re.I)
+    if m and shares_outstanding:
+        return float(m.group(1)) * 1e9 / shares_outstanding, f"${m.group(1)} billion 總額估算"
+    if m:
+        return None, f"${m.group(1)} billion（未能換算每股價）"
+    return None, "未有公開傳聞價"
+
+def fetch_us_heavy_news_candidate(ticker):
+    """美股重磅消息放量：盤前、細市值/流通盤、首5分鐘量、20日線、新聞關鍵詞。"""
+    try:
+        symbol = ticker.strip().upper().replace(".HK", "")
+        stock = yf.Ticker(symbol)
+        info = stock.info or {}
+        market_cap = info.get("marketCap")
+        float_shares = info.get("floatShares") or info.get("sharesOutstanding")
+        if not market_cap or market_cap >= 15_000_000_000:
+            return None
+        if not float_shares or float_shares >= 100_000_000:
+            return None
+
+        daily = stock.history(period="2mo", interval="1d")
+        if len(daily) < 21:
+            return None
+        prev_close = float(daily['Close'].iloc[-2])
+        yesterday_volume = float(daily['Volume'].iloc[-2])
+        ma20 = float(daily['Close'].tail(20).mean())
+
+        # 盤前 04:00-09:30 ET（yfinance prepost 數據，延遲視乎來源）
+        intraday = stock.history(period="5d", interval="5m", prepost=True)
+        if intraday.empty:
+            return None
+        idx = pd.to_datetime(intraday.index)
+        if idx.tz is not None:
+            idx = idx.tz_convert("America/New_York")
+        intraday = intraday.copy()
+        intraday.index = idx
+        latest_day = intraday.index.date.max()
+        today = intraday[intraday.index.date == latest_day]
+        premarket = today[(today.index.time >= dtime(4, 0)) & (today.index.time < dtime(9, 30))]
+        if premarket.empty:
+            return None
+        price = float(premarket['Close'].iloc[-1])
+        change_pct = (price / prev_close - 1) * 100
+        premarket_volume = float(premarket['Volume'].sum())
+        if price <= 5 or change_pct <= 8 or premarket_volume <= yesterday_volume * 0.5:
+            return None
+        if price <= ma20 * 1.15:
+            return None
+
+        # 首5分鐘成交量 vs 過去5日平均首5分鐘
+        first5_volumes = []
+        for day in sorted(set(intraday.index.date))[-6:-1]:
+            day_data = intraday[intraday.index.date == day]
+            regular = day_data[day_data.index.time >= dtime(9, 30)]
+            if not regular.empty:
+                first5_volumes.append(float(regular.iloc[0]['Volume']))
+        today_regular = today[today.index.time >= dtime(9, 30)]
+        if not first5_volumes or today_regular.empty:
+            return None
+        first5_volume = float(today_regular.iloc[0]['Volume'])
+        avg_first5 = sum(first5_volumes) / len(first5_volumes)
+        if avg_first5 <= 0 or first5_volume <= avg_first5 * 3:
+            return None
+
+        # 新聞關鍵詞：Bloomberg / advanced talks / all-cash / $XX billion / acquisition
+        matched = None
+        for item in (stock.news or []):
+            text, source, link = _news_text_and_source(item)
+            lower = text.lower()
+            has_keyword = any(k in lower for k in NEWS_KEYWORDS) or bool(re.search(r"\$\s*[0-9]+(?:\.[0-9]+)?\s*billion", lower))
+            if has_keyword:
+                matched = (text, source, link)
+                break
+        if not matched:
+            return None
+        news_text, news_source, news_link = matched
+        rumour_price, rumour_note = _extract_rumour_price(news_text, float_shares)
+        premium_multiple = round(rumour_price / price, 2) if rumour_price and price else None
+
+        return {
+            "標記": "重磅" if change_pct > 30 else "",
+            "代碼": symbol, "現價": round(price, 2), "升幅%": round(change_pct, 2),
+            "成交量": int(premarket_volume), "首5分鐘量倍數": round(first5_volume / avg_first5, 2),
+            "傳聞交易價": round(rumour_price, 2) if rumour_price else rumour_note,
+            "溢價倍數": premium_multiple, "新聞來源": news_source, "新聞連結": news_link,
+        }
+    except Exception:
+        return None
+
+def browser_notify(title, body):
+    # 只會喺 app 開住、瀏覽器容許通知時響；app 閂咗就唔會收到，唔係真正手機 Push。
+    safe_title = title.replace('"', "'")
+    safe_body = body.replace('"', "'")
+    components.html(
+        f"""
+        <script>
+        if ("Notification" in window) {{
+            if (Notification.permission === "granted") {{
+                new Notification("{safe_title}", {{body: "{safe_body}"}});
+            }} else if (Notification.permission !== "denied") {{
+                Notification.requestPermission().then(function(p) {{
+                    if (p === "granted") new Notification("{safe_title}", {{body: "{safe_body}"}});
+                }});
+            }}
+        }}
+        </script>
+        """,
+        height=0,
+    )
 
 # ====================== Tab 1: 自動掃描器 ======================
 with tab1:
@@ -376,24 +608,24 @@ with tab1:
 
 # ====================== Tab 2: 潛在爆升候選 ======================
 with tab2:
-    section_title("flame", "潛在翌日爆升候選")
-    st.caption(f"**目前市場：{market}** | 篩選條件：RVOL ≥ 2.5 + 現價 > VWAP")
+    section_title("flame", "潛在翌日爆升候選（港股）")
+    st.caption("每日14:45掃描：單日升幅2-6%（撇除已升10%+）｜成交額 ≥ 過去5日平均1.5倍｜股價在5日線之上｜最近3日有回調再升｜14:00後由低位反彈、尾盤買入盤增強")
+    hk_now = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+    st.info(f"香港時間 {hk_now:%H:%M}｜建議14:45後掃描，結果會俾埋翌日高開2%+機會、建議買入時間/價、止盈止蝕（教育估算，唔係保證）")
 
-    if st.button("掃描潛在爆升股", type="primary"):
-        pool = stock_pool[:25]  # 使用上面已定義的 pool
-        results = []
-        for t in pool:
-            data = fetch_data(t, market)
-            if data and data['rvol'] >= 2.5 and data['price'] > data['vwap']:
-                strength = "●●●" if data['rvol'] > 5 else "●●" if data['rvol'] > 3.5 else "●"
-                results.append([data['ticker'], data['price'], data['vwap'], data['rvol'], data['change_pct'], strength])
-
+    if st.button("掃描港股翌日爆升候選", type="primary"):
+        with st.spinner("正在掃描港股候選，請稍候..."):
+            results = []
+            for t in HK_BREAKOUT_POOL:
+                data = fetch_hk_next_day_candidate(t)
+                if data:
+                    results.append(data)
         if results:
-            df = pd.DataFrame(results, columns=["Ticker", "現價", "VWAP", "RVOL", "升幅%", "強勢度"])
-            st.dataframe(df.sort_values("RVOL", ascending=False), use_container_width=True, hide_index=True)
-            st.success("以上為最強勢候選 • 請結合風險管理使用")
+            df = pd.DataFrame(results).sort_values("機會評分", ascending=False).reset_index(drop=True)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.success(f"找到 {len(results)} 隻最有機會翌日高開2%+嘅候選 • 請結合風險管理使用")
         else:
-            st.info("今日未有足夠強勢的爆升候選")
+            st.info("暫時未有同時符合全部條件嘅港股候選")
 
 # ====================== 其餘功能保持不變 ======================
 with tab3:
@@ -472,3 +704,48 @@ with tab5:
                     st.rerun()
     else:
         st.info("目前沒有警報")
+
+
+# ====================== Tab 6: 有重磅消息爆升（美股） ======================
+with tab6:
+    section_title("bell", "有重磅消息爆升（美股）")
+    st.caption("盤前04:00-09:30 ET｜股價>5美元、升幅>8%、盤前量>昨日全日50%｜市值<150億、流通盤<1億｜首5分鐘量>過去5日平均首5分鐘x3｜價格企上20日線15%以上｜新聞含 Bloomberg / advanced talks / all-cash / $XX billion / acquisition")
+    st.warning("自動掃描只會喺呢個 app 開住嗰陣運作，通知係瀏覽器通知；app 閂咗或者電話鎖屏清走頁面，就唔會收到真正手機 Push。要閂app都響，需要另外接 Push 服務同後台伺服器。")
+
+    auto_scan = st.checkbox("自動背後掃描（app開住時）", value=False, key="us_news_auto_scan")
+    scan_interval = st.slider("自動掃描間隔（秒）", 60, 900, 300, 60, key="us_news_scan_interval")
+    manual_scan = st.button("立即掃描重磅消息股", type="primary", key="us_news_manual_scan")
+
+    if "us_news_last_scan" not in st.session_state:
+        st.session_state.us_news_last_scan = 0
+    due = auto_scan and (time.time() - st.session_state.us_news_last_scan >= scan_interval)
+
+    if manual_scan or due:
+        st.session_state.us_news_last_scan = time.time()
+        with st.spinner("正在掃描美股重磅消息放量股，請稍候..."):
+            results = []
+            for t in US_NEWS_POOL:
+                data = fetch_us_heavy_news_candidate(t)
+                if data:
+                    results.append(data)
+        st.session_state.us_news_results = results
+        if results:
+            heavy = [r for r in results if r["標記"] == "重磅"]
+            target = heavy[0] if heavy else results[0]
+            browser_notify(
+                "有重磅消息爆升" if heavy else "重磅消息掃描有結果",
+                f"{target['代碼']} 現價 {target['現價']}，升幅 {target['升幅']}%"
+            )
+
+    results = st.session_state.get("us_news_results", [])
+    if results:
+        df = pd.DataFrame(results).sort_values("升幅%", ascending=False).reset_index(drop=True)
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.success("升幅>30%已標記為「重磅」• 傳聞交易價/溢價倍數只係按新聞文字估算，落單前要核實新聞原文")
+    elif manual_scan or due:
+        st.info("暫時未有同時符合全部條件嘅美股重磅消息候選")
+
+    if auto_scan:
+        st.caption(f"自動掃描開住：每 {scan_interval} 秒掃一次（app要保持開啟）")
+        time.sleep(scan_interval)
+        st.rerun()
